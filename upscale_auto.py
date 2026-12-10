@@ -1,10 +1,13 @@
-import os
-import sys
-import requests
-import zipfile
-import subprocess
 import argparse
+import os
 import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from typing import Optional
+
+import requests
 from tqdm import tqdm
 
 EXECUTABLE_MAP = {
@@ -13,6 +16,32 @@ EXECUTABLE_MAP = {
     "darwin": "realesrgan-ncnn-vulkan"
 }
 DEFAULT_MODEL = "realesrgan-x4plus"
+
+def validar_modelo_escala(model: str, scale: int) -> Optional[str]:
+    if "x4plus" in model.lower() and scale != 4:
+        return (
+            f"O modelo '{model}' (família x4plus) suporta apenas escala 4x, "
+            f"mas foi solicitada escala {scale}x. "
+            "Para escala 2x, use '-m realesr-animevideov3'."
+        )
+    return None
+
+def planejar_saidas(image_files, scale, fmt, output_dir=None):
+    usados = set()
+    plano = []
+    for filename in image_files:
+        base_name = os.path.splitext(filename)[0]
+        prefixo = f"{base_name}_upscaled_{scale}x"
+        candidato = f"{prefixo}.{fmt}"
+        n = 1
+        while candidato.lower() in usados or (
+            output_dir is not None and os.path.exists(os.path.join(output_dir, candidato))
+        ):
+            candidato = f"{prefixo}_({n}).{fmt}"
+            n += 1
+        usados.add(candidato.lower())
+        plano.append((filename, candidato))
+    return plano
 
 def get_platform_info():
     platform = sys.platform
@@ -102,6 +131,11 @@ def main():
     
     args = parser.parse_args()
 
+    erro_escala = validar_modelo_escala(args.model, args.scale)
+    if erro_escala:
+        print(f"[ERRO] {erro_escala}")
+        sys.exit(1)
+
     os.makedirs(args.output, exist_ok=True)
     realesrgan_exe = setup_realesrgan(args.install_dir)
     
@@ -110,45 +144,51 @@ def main():
         print("[AVISO] Nenhuma imagem encontrada na pasta de entrada.")
         return
 
-    print(f"\n[INFO] {len(image_files)} imagens encontradas. Iniciando processo em lote (batch processing)...")
-    
-    # Cria um diretório temporário para a saída bruta do Real-ESRGAN
-    import tempfile
-    import shutil
+    plano = planejar_saidas(image_files, args.scale, args.format, output_dir=args.output)
+    bases = [os.path.splitext(f)[0].lower() for f in image_files]
+    tem_colisao = len(bases) != len(set(bases))
+
     temp_out_dir = tempfile.mkdtemp()
     
     try:
-        # Executa o Real-ESRGAN em todo o diretório de entrada
-        command = [realesrgan_exe, "-i", args.input, "-o", temp_out_dir, "-n", args.model, "-s", str(args.scale), "-f", args.format]
-        print(f"[INFO] Executando comando: {' '.join(command)}")
-        
-        # O Real-ESRGAN não tem uma barra de progresso fácil de capturar via CLI no batch mode para o tqdm do Python de forma simples.
-        # Então rodamos o comando inteiro.
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
-        
-        if result.returncode != 0:
-            print(f"[ERRO] Falha no processamento em lote:\n{result.stderr}")
-        else:
-            print("[INFO] Processamento pelo Real-ESRGAN concluído. Renomeando e movendo arquivos...")
-            
-            # Renomeia os arquivos gerados e os move para a pasta de destino final
-            for filename in tqdm(image_files, desc="Finalizando imagens"):
-                base_name = os.path.splitext(filename)[0]
-                temp_filename = f"{base_name}.{args.format}"
-                temp_filepath = os.path.join(temp_out_dir, temp_filename)
-                
-                final_filename = f"{base_name}_upscaled_{args.scale}x.{args.format}"
-                final_filepath = os.path.join(args.output, final_filename)
-                
-                if os.path.exists(temp_filepath):
-                    shutil.move(temp_filepath, final_filepath)
-                    # tqdm.write(f"[INFO] Movido para -> '{final_filename}'.")
+        if tem_colisao:
+            print(f"\n[INFO] {len(image_files)} imagens encontradas (colisão de nomes detectada). Processando arquivo a arquivo...")
+            for idx, (filename, final_filename) in enumerate(tqdm(plano, desc="Processando imagens")):
+                in_path = os.path.join(args.input, filename)
+                temp_filepath = os.path.join(temp_out_dir, f"{idx}.{args.format}")
+                command = [realesrgan_exe, "-i", in_path, "-o", temp_filepath, "-n", args.model, "-s", str(args.scale), "-f", args.format]
+                result = subprocess.run(command, capture_output=True, text=True, check=False)
+                if result.returncode != 0:
+                    tqdm.write(f"[ERRO] Falha ao processar '{filename}':\n{result.stderr}")
+                elif os.path.exists(temp_filepath):
+                    shutil.move(temp_filepath, os.path.join(args.output, final_filename))
                 else:
-                    tqdm.write(f"[AVISO] Arquivo esperado '{temp_filename}' não encontrado na saída do Real-ESRGAN.")
-            
+                    tqdm.write(f"[AVISO] Saída esperada não encontrada para '{filename}'.")
             print("\n[SUCESSO] Processo concluído.")
+        else:
+            print(f"\n[INFO] {len(image_files)} imagens encontradas. Iniciando processo em lote (batch processing)...")
+            command = [realesrgan_exe, "-i", args.input, "-o", temp_out_dir, "-n", args.model, "-s", str(args.scale), "-f", args.format]
+            print(f"[INFO] Executando comando: {' '.join(command)}")
+            
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            
+            if result.returncode != 0:
+                print(f"[ERRO] Falha no processamento em lote:\n{result.stderr}")
+            else:
+                print("[INFO] Processamento pelo Real-ESRGAN concluído. Renomeando e movendo arquivos...")
+                for filename, final_filename in tqdm(plano, desc="Finalizando imagens"):
+                    base_name = os.path.splitext(filename)[0]
+                    temp_filename = f"{base_name}.{args.format}"
+                    temp_filepath = os.path.join(temp_out_dir, temp_filename)
+                    final_filepath = os.path.join(args.output, final_filename)
+                    
+                    if os.path.exists(temp_filepath):
+                        shutil.move(temp_filepath, final_filepath)
+                    else:
+                        tqdm.write(f"[AVISO] Arquivo esperado '{temp_filename}' não encontrado na saída do Real-ESRGAN.")
+                
+                print("\n[SUCESSO] Processo concluído.")
     finally:
-        # Limpa a pasta temporária
         shutil.rmtree(temp_out_dir, ignore_errors=True)
 
 if __name__ == "__main__":
